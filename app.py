@@ -24,16 +24,78 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from cryptography.fernet import Fernet, InvalidToken
 
 app = Flask(__name__)
-# IMPORTANTE: defina FLASK_SECRET no Render (texto longo e aleatório). Sem ele, uma chave
-# temporária é gerada a cada reinício e todos os usuários precisam entrar de novo.
-app.secret_key = os.environ.get("FLASK_SECRET") or secrets.token_urlsafe(48)
-if not os.environ.get("FLASK_SECRET"):
-    print("AVISO: FLASK_SECRET nao definido. Usando chave temporaria.")
+EM_PRODUCAO = bool(os.environ.get("RENDER"))  # o Render define esta variável automaticamente
 
-# Única conta com prioridade máxima (VIP). Para liberar outra no futuro, acrescente o e-mail aqui.
-EMAILS_VIP = [
-    "lojashopee995@gmail.com",
-]
+# IMPORTANTE: defina FLASK_SECRET no Render (texto longo e aleatório). Sem ele, uma chave
+# temporária é gerada a cada reinício, todos os usuários precisam entrar de novo e as
+# credenciais de loja cifradas ficam indecifráveis. Em produção isso agora impede a subida.
+_FLASK_SECRET = os.environ.get("FLASK_SECRET", "").strip()
+if EM_PRODUCAO and (len(_FLASK_SECRET) < 32 or len(set(_FLASK_SECRET)) < 12):
+    raise RuntimeError(
+        "FLASK_SECRET ausente ou fraco no Render. Defina um texto aleatório com pelo "
+        "menos 32 caracteres nas variáveis de ambiente antes de subir. ATENÇÃO: trocar "
+        "um segredo já em uso desloga os usuários e invalida as credenciais de loja "
+        "cifradas — se já existe um segredo curto em uso, planeje a migração em vez de "
+        "simplesmente substituí-lo."
+    )
+app.secret_key = _FLASK_SECRET or secrets.token_urlsafe(48)
+if not _FLASK_SECRET:
+    print("AVISO: FLASK_SECRET nao definido. Usando chave temporaria (ok apenas em desenvolvimento).")
+
+# Headers de segurança em todas as respostas (M4).
+# A CSP vai em report-only por enquanto: a página usa script/style inline e
+# handlers onclick, então uma CSP estrita quebraria a interface. Report-only
+# não bloqueia nada — só mostra violações no console — e serve de ensaio para
+# a CSP definitiva (Fase 2, após migrar os handlers para addEventListener).
+_CSP_REPORT_ONLY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: https:; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+@app.after_request
+def _headers_de_seguranca(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"
+    )
+    resp.headers.setdefault("Content-Security-Policy-Report-Only", _CSP_REPORT_ONLY)
+    if EM_PRODUCAO:
+        # Sem "preload": incluir subdomínios já é compromisso suficiente aqui.
+        resp.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return resp
+
+
+# Teto de corpo de requisição (M15): a API só recebe JSON pequeno (sem upload).
+# 256 KB é folga ampla para descrição + lista de imagens.
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+
+
+@app.errorhandler(413)
+def _corpo_muito_grande(_erro):
+    return jsonify(erro="Requisição muito grande."), 413
+
+# Contas VIP (prioridade máxima), via variável de ambiente — nunca no código (M11/M12).
+# VIP_EMAILS: um e-mail ou lista separada por vírgulas, definida no Render.
+# Quem já tem a flag eh_vip no banco continua VIP mesmo sem a variável.
+EMAILS_VIP = {
+    e.strip().lower()
+    for e in os.environ.get("VIP_EMAILS", "").split(",")
+    if e.strip()
+}
 
 CHAVE_GOOGLE = os.environ.get("CHAVE_GOOGLE", "")
 CHAVE_OPENAI = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -68,7 +130,12 @@ WHATSAPP_LANG = os.environ.get("WHATSAPP_LANG", "pt_BR")
 WHATSAPP_API_VERSION = os.environ.get("WHATSAPP_API_VERSION", "v24.0")
 WHATSAPP_LIMITE_DIARIO = int(os.environ.get("WHATSAPP_LIMITE_DIARIO", "200"))  # teto de envios/dia (protege seu bolso)
 WHATSAPP_ATIVO = bool(WHATSAPP_TOKEN and WHATSAPP_PHONE_ID)
-MOSTRAR_CODIGO_NO_LOG = os.environ.get("MOSTRAR_CODIGO_NO_LOG", "nao").lower() == "sim"  # só para testes locais
+# Só para testes locais: em produção a flag é ignorada mesmo se definida (M16),
+# porque o código de recuperação impresso no log permite resetar qualquer senha.
+MOSTRAR_CODIGO_NO_LOG = (
+    not EM_PRODUCAO
+    and os.environ.get("MOSTRAR_CODIGO_NO_LOG", "nao").lower() == "sim"
+)
 
 LOCK_PROCESSAMENTO = threading.Lock()
 
@@ -89,7 +156,6 @@ SERIALIZADOR_OAUTH = URLSafeTimedSerializer(app.secret_key, salt="dropai-store-o
 # Antes, faltando qualquer peça ele caía em silêncio no SQLite local, que o Render apaga a
 # cada reinício: era por isso que as contas sumiam.
 USA_TURSO = bool(TURSO_URL and TURSO_TOKEN)
-EM_PRODUCAO = bool(os.environ.get("RENDER"))  # o Render define esta variável automaticamente
 
 
 def descrever_banco():
@@ -101,8 +167,12 @@ def descrever_banco():
 
 print("BANCO DE DADOS EM USO:", descrever_banco())
 if EM_PRODUCAO and not USA_TURSO:
-    print("ATENCAO: rodando no Render SEM Turso. Contas e produtos serao APAGADOS a cada reinicio/deploy. "
-          "Defina TURSO_DATABASE_URL e TURSO_AUTH_TOKEN nas variaveis de ambiente do Render.")
+    # Fail-closed (M17): no Render, SQLite local é apagado a cada reinício/deploy.
+    # Subir assim "funcionando" é pior do que não subir: contas somem em silêncio.
+    raise RuntimeError(
+        "Rodando no Render SEM Turso. Defina TURSO_DATABASE_URL e TURSO_AUTH_TOKEN "
+        "nas variáveis de ambiente do Render antes de subir."
+    )
 
 
 def _turso_http_base(url):
@@ -267,10 +337,6 @@ def init_db():
         if senha and not senha.startswith(PREFIXOS_HASH):
             db_run("UPDATE usuarios SET senha = ? WHERE id = ?", [gerar_hash(senha), uid])
 
-    # Limpeza única: se alguém se cadastrou com os e-mails de exemplo da lista antiga de VIP,
-    # essa conta perde o VIP. Só mexe nesses dois e-mails; pode apagar este bloco depois do 1º deploy.
-    for _email in ("email_do_seu_pai@gmail.com", "email_do_seu_irmao@gmail.com"):
-        db_run("UPDATE usuarios SET eh_vip = 0 WHERE email = ?", [_email])
 
 
 try:
@@ -474,6 +540,21 @@ def url_publica_segura(url):
         return True
     except Exception:
         return False
+
+
+def url_https_exibicao(url):
+    """URL segura para exibir em href/src: só https com host e sem credenciais.
+
+    Usada nos campos que vêm de terceiros (SerpAPI) e vão para a página.
+    Retorna "" para qualquer outra coisa (javascript:, data:, http:, etc.).
+    """
+    try:
+        p = urlparse(str(url or "").strip())
+        if p.scheme != "https" or not p.hostname or p.username or p.password:
+            return ""
+        return p.geturl()
+    except Exception:
+        return ""
 
 
 def _iterar_produtos_jsonld(obj):
@@ -779,6 +860,9 @@ def validar_imagens(urls, registrar, limite=MAX_IMAGENS):
         u = str(u).strip()
         if not u:
             continue
+        if urlparse(u).path.lower().endswith(".svg"):
+            registrar("Uma foto da origem foi ignorada: SVG não é aceito como foto de produto.")
+            continue
         try:
             chave = _chave_imagem(u)
             if chave in vistas:
@@ -794,7 +878,12 @@ def validar_imagens(urls, registrar, limite=MAX_IMAGENS):
                         break
             final = getattr(r, "url_final_dropai", u)
             r.close()
-            if r.status_code == 200 and tipo.startswith("image/") and 0 < tamanho < 10_000_000:
+            tipo_base = tipo.split(";")[0].strip()
+            eh_svg = (
+                tipo_base == "image/svg+xml"
+                or urlparse(final).path.lower().endswith(".svg")
+            )
+            if r.status_code == 200 and tipo.startswith("image/") and not eh_svg and 0 < tamanho < 10_000_000:
                 chave_final = _chave_imagem(final)
                 if chave_final not in vistas:
                     validas.append(final)
@@ -1238,6 +1327,8 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pagina.html"
 # ---------------------------------------------------------------------------
 
 SENHA_MIN = 8
+SENHA_MAX = 128          # teto para cadastro/redefinição (M15)
+SENHA_MAX_LOGIN = 1024   # login aceita senhas antigas mais longas, mas com teto anti-DoS
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}$")
 ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{2,80}$")
 COOKIE_SESSAO = "dropai_sessao"
@@ -1273,7 +1364,7 @@ def contar_tentativa(chave):
 
 
 def eh_vip_email(email):
-    return email in [e.lower() for e in EMAILS_VIP]
+    return str(email or "").strip().lower() in EMAILS_VIP
 
 
 def _linha_para_usuario(u):
@@ -1470,7 +1561,10 @@ def cooldown_ativo(chave):
 
 @app.route("/saude")
 def saude():
-    return "ok - banco: " + ("turso (permanente)" if USA_TURSO else "sqlite local (APAGA a cada reinicio no Render)")
+    # Mínimo de propósito (M7): healthcheck público não deve revelar
+    # infraestrutura. O banco em uso já aparece no log de subida, e sem
+    # Turso em produção o app nem sobe (fail-closed, seção 2.2).
+    return Response("ok", mimetype="text/plain")
 
 
 @app.route("/")
@@ -1506,8 +1600,8 @@ def registrar_usuario():
 
     if not EMAIL_RE.match(email):
         return jsonify(erro="Informe um e-mail válido"), 400
-    if len(senha) < SENHA_MIN:
-        return jsonify(erro=f"A senha precisa ter pelo menos {SENHA_MIN} caracteres"), 400
+    if len(senha) < SENHA_MIN or len(senha) > SENHA_MAX:
+        return jsonify(erro=f"A senha precisa ter entre {SENHA_MIN} e {SENHA_MAX} caracteres"), 400
     if telefone_txt and not telefone:
         return jsonify(erro="WhatsApp inválido. Use DDD + número, ex.: (11) 91234-5678"), 400
     if limite_excedido("reg:" + ip_cliente(), 10, 3600):
@@ -1530,6 +1624,8 @@ def login_usuario():
     d = request.get_json(force=True, silent=True) or {}
     email = str(d.get("email", "")).strip().lower()
     senha = str(d.get("senha", ""))
+    if len(senha) > SENHA_MAX_LOGIN:
+        return jsonify(erro="E-mail ou senha incorretos"), 401
     lembrar = bool(d.get("lembrar", True))
 
     chave_email, chave_ip = "login:" + email, "loginip:" + ip_cliente()
@@ -1636,8 +1732,8 @@ def redefinir_senha():
 
     if not email or not codigo or not nova_senha:
         return jsonify(erro="Preencha todos os campos."), 400
-    if len(nova_senha) < SENHA_MIN:
-        return jsonify(erro=f"A nova senha precisa ter pelo menos {SENHA_MIN} caracteres"), 400
+    if len(nova_senha) < SENHA_MIN or len(nova_senha) > SENHA_MAX:
+        return jsonify(erro=f"A nova senha precisa ter entre {SENHA_MIN} e {SENHA_MAX} caracteres"), 400
     if limite_excedido("red:" + ip_cliente(), 20, 3600):
         return jsonify(erro="Muitas tentativas. Tente novamente mais tarde."), 429
     contar_tentativa("red:" + ip_cliente())
@@ -1881,8 +1977,8 @@ def buscar_imagens_produto():
                 continue
             candidatos.append({"url": url, "titulo": str(item.get("title") or "Imagem do produto")[:160],
                                "origem": str(item.get("source") or "")[:100],
-                               "pagina": str(item.get("link") or "")[:600],
-                               "miniatura": str(item.get("thumbnail") or "")[:600]})
+                               "pagina": url_https_exibicao(item.get("link"))[:600],
+                               "miniatura": url_https_exibicao(item.get("thumbnail"))[:600]})
         return jsonify(imagens=candidatos)
     except requests.RequestException:
         return jsonify(erro="Não foi possível consultar a busca de imagens agora."), 502
@@ -2192,7 +2288,9 @@ def service_worker():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=10000)
+    # Em produção quem serve é o gunicorn (render.yaml/Procfile); este bloco
+    # é só para rodar local. $PORT é definido pelo Render.
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
 
 
 

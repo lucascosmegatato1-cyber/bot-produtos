@@ -1,5 +1,8 @@
-flask
-requests
-gunicorn
-libsql-client
-cryptography
+# Dependências diretas com versão fixada (auditoria A11).
+# Atualizar em commit próprio, conferindo o changelog — nunca deixar solto.
+Flask==3.1.3
+Werkzeug==3.1.9
+itsdangerous==2.2.0
+requests==2.34.2
+gunicorn==27.0.1
+cryptography==51.0.1

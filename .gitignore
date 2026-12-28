@@ -1,0 +1,20 @@
+# Segredos e ambiente local — nunca commitar
+.env
+.env.*
+
+# Banco local de desenvolvimento (SQLite)
+dropai.db
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Sistema/editor
+.DS_Store
+.idea/
+.vscode/

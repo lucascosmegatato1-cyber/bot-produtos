@@ -676,6 +676,14 @@
       return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
+    // Só https vai para href/src; qualquer outro esquema vira vazio (M3).
+    function urlSeguraHttps(u) {
+      try {
+        const p = new URL(String(u == null ? '' : u));
+        return p.protocol === 'https:' ? p.href : '';
+      } catch (e) { return ''; }
+    }
+
     function atualizarCamposPlataforma() {
       const plataforma = document.getElementById('cfg-plataforma').value;
       document.getElementById('yampi-config-fields').style.display = plataforma === 'yampi' ? 'block' : 'none';
@@ -731,8 +739,8 @@
         if(!imagens.length) { destino.innerText = 'Nenhuma imagem encontrada.'; return; }
         destino.innerHTML = '<p>Confira se é exatamente o mesmo produto e se você tem autorização para usar cada imagem.</p>' + imagens.map((im, i) =>
           `<div style="display:flex;gap:10px;align-items:center;margin:8px 0;padding:8px;border:1px solid var(--border);border-radius:8px;">
-            <img src="${esc(im.miniatura)}" alt="${esc(im.titulo)}" style="width:64px;height:64px;object-fit:contain;border-radius:6px;">
-            <span style="flex:1;">${esc(im.titulo)}<br><small>${esc(im.origem)}</small><br><a href="${esc(im.pagina)}" target="_blank" rel="noopener noreferrer">Ver página de origem</a></span>
+            <img src="${esc(urlSeguraHttps(im.miniatura))}" alt="${esc(im.titulo)}" style="width:64px;height:64px;object-fit:contain;border-radius:6px;">
+            <span style="flex:1;">${esc(im.titulo)}<br><small>${esc(im.origem)}</small><br><a href="${esc(urlSeguraHttps(im.pagina))}" target="_blank" rel="noopener noreferrer">Ver página de origem</a></span>
             <button type="button" class="btn-usar-imagem" data-indice="${i}">Usar</button>
           </div>`).join('');
         destino.querySelectorAll('.btn-usar-imagem').forEach(btn => btn.addEventListener('click', () => {
