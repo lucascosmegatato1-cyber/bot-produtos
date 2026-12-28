@@ -50,3 +50,29 @@ services:
         sync: false
       - key: NUVEMSHOP_APP_SECRET
         sync: false
+      # Quota por usuario comum (C1). Opcionais: sem definir valem os defaults
+      # do codigo (importacoes 30/dia e 300/mes, buscas 60/dia, sugestoes
+      # IA 30/dia; VIP sem limite). Nenhuma e obrigatoria para subir.
+      - key: QUOTA_IMPORTACOES_DIA
+        sync: false
+      - key: QUOTA_IMPORTACOES_MES
+        sync: false
+      - key: QUOTA_BUSCAS_DIA
+        sync: false
+      - key: QUOTA_SUGESTOES_DIA
+        sync: false
+      # Tarifas USD para ESTIMAR custo em uso_api. Opcionais: sem definir, o
+      # custo fica NULL (desconhecido). Ao definir, confira a tabela atual
+      # do provedor (preco varia por modelo/plano).
+      - key: OPENAI_PRECO_1M_ENTRADA_USD
+        sync: false
+      - key: OPENAI_PRECO_1M_SAIDA_USD
+        sync: false
+      - key: GEMINI_PRECO_1M_ENTRADA_USD
+        sync: false
+      - key: GEMINI_PRECO_1M_SAIDA_USD
+        sync: false
+      - key: SERPAPI_PRECO_BUSCA_USD
+        sync: false
+      - key: YOUTUBE_PRECO_BUSCA_USD
+        sync: false
