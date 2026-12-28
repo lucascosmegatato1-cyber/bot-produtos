@@ -18,6 +18,10 @@ services:
       # Blueprint não cria nem sobrescreve o valor).
       - key: FLASK_SECRET
         sync: false
+      # Chave Fernet própria das credenciais de loja (A2). Opcional: sem ela,
+      # usa a chave legada derivada do FLASK_SECRET. Nunca commitar o valor.
+      - key: STORE_ENCRYPTION_KEY
+        sync: false
       - key: TURSO_DATABASE_URL
         sync: false
       - key: TURSO_AUTH_TOKEN

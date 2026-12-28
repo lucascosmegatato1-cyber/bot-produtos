@@ -21,7 +21,7 @@ import requests
 from flask import Flask, request, jsonify, Response, send_file, g, redirect
 from werkzeug.security import generate_password_hash, check_password_hash
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, MultiFernet, InvalidToken
 
 app = Flask(__name__)
 EM_PRODUCAO = bool(os.environ.get("RENDER"))  # o Render define esta variável automaticamente
@@ -142,12 +142,80 @@ LOCK_PROCESSAMENTO = threading.Lock()
 UA_NAVEGADOR = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
-# Tokens OAuth das lojas são cifrados antes de serem gravados no store_connections.
-# A chave deriva do FLASK_SECRET estável já exigido em produção.
-CHAVE_CIFRAGEM_LOJAS = base64.urlsafe_b64encode(
+# Credenciais das lojas (OAuth em store_connections e token/secret da Yampi em
+# usuarios) são cifradas antes de serem gravadas no banco (A1/A2).
+# Chave primária: STORE_ENCRYPTION_KEY (chave Fernet própria, só no Render).
+# Chave legada: derivada do FLASK_SECRET, como nas versões anteriores — continua
+# na lista para decifrar tudo que já está gravado. O MultiFernet cifra sempre
+# com a primeira chave e decifra com qualquer uma das duas, então definir a
+# variável nova não quebra nenhuma credencial existente: os registros vão sendo
+# regravados com a chave nova na migração de subida (init_db) e nas gravações.
+_CHAVE_LEGADA_LOJAS = base64.urlsafe_b64encode(
     hashlib.sha256((app.secret_key + "|dropai-store-connections").encode("utf-8")).digest()
 )
-CIFRADOR_LOJAS = Fernet(CHAVE_CIFRAGEM_LOJAS)
+_CIFRADOR_LEGADO = Fernet(_CHAVE_LEGADA_LOJAS)
+_STORE_ENCRYPTION_KEY = os.environ.get("STORE_ENCRYPTION_KEY", "").strip()
+_CIFRADOR_PRIMARIO = None
+if _STORE_ENCRYPTION_KEY:
+    try:
+        _CIFRADOR_PRIMARIO = Fernet(_STORE_ENCRYPTION_KEY.encode("ascii"))
+    except (ValueError, TypeError, UnicodeEncodeError):
+        # Fail-closed: variável presente mas inválida é erro de configuração.
+        # Subir assim cifraria com a chave errada (ou fingiria cifrar). O valor
+        # da variável nunca é impresso.
+        raise RuntimeError(
+            "STORE_ENCRYPTION_KEY definida no Render, mas não é uma chave Fernet "
+            "válida. Gere uma com: python -c \"from cryptography.fernet import "
+            "Fernet; print(Fernet.generate_key().decode())\" e cole o resultado "
+            "na variável, ou remova a variável para usar a chave legada."
+        )
+elif EM_PRODUCAO:
+    print("AVISO: STORE_ENCRYPTION_KEY nao definida. As credenciais de loja serao "
+          "cifradas com a chave legada derivada do FLASK_SECRET. Defina uma chave "
+          "Fernet propria no Render para separar os segredos (auditoria A2).")
+CIFRADOR_LOJAS = MultiFernet(
+    [_CIFRADOR_PRIMARIO, _CIFRADOR_LEGADO] if _CIFRADOR_PRIMARIO else [_CIFRADOR_LEGADO]
+)
+
+# Token/secret da Yampi ficam nas mesmas colunas de sempre (api_token/api_secret),
+# com este prefixo marcando "valor cifrado". Sem prefixo = texto puro legado,
+# que continua sendo lido normalmente e é regravado cifrado na migração.
+PREFIXO_CREDENCIAL_CIFRADA = "enc:v1:"
+
+
+def cifrar_campo_loja(valor):
+    """Cifra um campo de credencial (Yampi) para gravar no banco. Vazio fica vazio."""
+    valor = str(valor or "")
+    if not valor:
+        return ""
+    return PREFIXO_CREDENCIAL_CIFRADA + CIFRADOR_LOJAS.encrypt(valor.encode("utf-8")).decode("ascii")
+
+
+def decifrar_campo_loja(valor):
+    """Lê um campo de credencial do banco.
+
+    Devolve (valor_em_texto_puro, precisa_regravar). Texto puro legado volta
+    como está, com precisa_regravar=True. Valor cifrado com a chave legada
+    também pede regravação quando já existe chave primária (rotação). Valor
+    cifrado indecifrável (chave trocada/perdida) volta vazio e NÃO é regravado:
+    o registro fica preservado para recuperação se a chave certa voltar, e a
+    loja aparece como não configurada em vez de usar o texto cifrado como token.
+    """
+    valor = str(valor or "")
+    if not valor:
+        return "", False
+    if not valor.startswith(PREFIXO_CREDENCIAL_CIFRADA):
+        return valor, True
+    bruto = valor[len(PREFIXO_CREDENCIAL_CIFRADA):].encode("ascii", "ignore")
+    if _CIFRADOR_PRIMARIO is not None:
+        try:
+            return _CIFRADOR_PRIMARIO.decrypt(bruto).decode("utf-8"), False
+        except (InvalidToken, ValueError, UnicodeDecodeError):
+            pass
+    try:
+        return _CIFRADOR_LEGADO.decrypt(bruto).decode("utf-8"), _CIFRADOR_PRIMARIO is not None
+    except (InvalidToken, ValueError, UnicodeDecodeError):
+        return "", False
 SERIALIZADOR_OAUTH = URLSafeTimedSerializer(app.secret_key, salt="dropai-store-oauth")
 
 
@@ -256,6 +324,70 @@ def senha_confere(senha, guardado):
     return bool(guardado) and guardado.startswith(PREFIXOS_HASH) and check_password_hash(guardado, senha)
 
 
+def _migrar_credenciais_loja_no_boot():
+    """Migra credenciais de loja para o formato cifrado atual (A1/A2).
+
+    Idempotente e oportunista: roda na subida (processo único), regrava só o
+    que está em texto puro (Yampi) ou cifrado com a chave legada havendo chave
+    primária (Yampi e store_connections). Falha aqui nunca impede a subida nem
+    o login — só registra contagens no log, nunca valores de credencial.
+    """
+    migrados = falhas = indecifraveis = 0
+    try:
+        linhas = db_run("SELECT id, api_token, api_secret FROM usuarios", fetch=True) or []
+    except Exception:
+        print("AVISO: nao foi possivel verificar as credenciais Yampi para migracao.")
+        linhas = []
+    for uid, token_bruto, secret_bruto in linhas:
+        token, token_regravar = decifrar_campo_loja(token_bruto)
+        secret, secret_regravar = decifrar_campo_loja(secret_bruto)
+        for bruto, claro in ((token_bruto, token), (secret_bruto, secret)):
+            if str(bruto or "").startswith(PREFIXO_CREDENCIAL_CIFRADA) and not claro:
+                indecifraveis += 1
+        conjuntos, params = [], []
+        if token_regravar and token:
+            conjuntos.append("api_token = ?")
+            params.append(cifrar_campo_loja(token))
+        if secret_regravar and secret:
+            conjuntos.append("api_secret = ?")
+            params.append(cifrar_campo_loja(secret))
+        if not conjuntos:
+            continue
+        try:
+            # nomes de coluna fixos no código; valores sempre por parâmetro
+            db_run("UPDATE usuarios SET " + ", ".join(conjuntos) + " WHERE id = ?", params + [uid])
+            migrados += 1
+        except Exception:
+            falhas += 1
+    if _CIFRADOR_PRIMARIO is not None:
+        try:
+            conexoes = db_run("SELECT id, credentials_enc FROM store_connections", fetch=True) or []
+        except Exception:
+            conexoes = []
+        for cid, valor in conexoes:
+            bruto = str(valor or "").encode("ascii", "ignore")
+            try:
+                _CIFRADOR_PRIMARIO.decrypt(bruto)
+                continue  # já está com a chave primária
+            except (InvalidToken, ValueError):
+                pass
+            try:
+                claro = _CIFRADOR_LEGADO.decrypt(bruto)
+            except (InvalidToken, ValueError):
+                indecifraveis += 1
+                continue
+            try:
+                db_run("UPDATE store_connections SET credentials_enc = ? WHERE id = ?",
+                       [_CIFRADOR_PRIMARIO.encrypt(claro).decode("ascii"), cid])
+                migrados += 1
+            except Exception:
+                falhas += 1
+    if migrados or falhas or indecifraveis:
+        print(f"Credenciais de loja: {migrados} registro(s) migrado(s) para o formato "
+              f"cifrado atual, {falhas} falha(s), {indecifraveis} indecifravel(is) "
+              f"(preservados; confira STORE_ENCRYPTION_KEY/FLASK_SECRET).")
+
+
 def init_db():
     db_run("""
         CREATE TABLE IF NOT EXISTS usuarios (
@@ -336,6 +468,8 @@ def init_db():
     for uid, senha in db_run("SELECT id, senha FROM usuarios", fetch=True) or []:
         if senha and not senha.startswith(PREFIXOS_HASH):
             db_run("UPDATE usuarios SET senha = ? WHERE id = ?", [gerar_hash(senha), uid])
+    # Migração: credenciais Yampi em texto puro (e rotação para a chave primária)
+    _migrar_credenciais_loja_no_boot()
 
 
 
@@ -1369,7 +1503,9 @@ def eh_vip_email(email):
 
 def _linha_para_usuario(u):
     return {"id": u[0], "email": u[1], "senha": u[2], "eh_vip": bool(u[3]) or eh_vip_email(u[1]),
-            "plataforma": u[4] or "yampi", "loja_url": u[5] or "", "api_token": u[6] or "", "api_secret": u[7] or "",
+            "plataforma": u[4] or "yampi", "loja_url": u[5] or "",
+            # no banco vai cifrado (enc:v1:...); em memória, texto puro p/ uso interno
+            "api_token": decifrar_campo_loja(u[6])[0], "api_secret": decifrar_campo_loja(u[7])[0],
             "telefone": u[8] or "", "telefone_verificado": bool(u[9])}
 
 
@@ -1815,8 +1951,10 @@ def salvar_config():
     if not ALIAS_RE.match(loja_url):
         return jsonify(erro="Alias da loja inválido (use letras, números, - ou _)."), 400
 
+    # token/secret nunca são gravados em texto puro (A1); campo em branco já
+    # veio preenchido com o valor atual decifrado e é recifrado aqui.
     db_run("UPDATE usuarios SET plataforma = ?, loja_url = ?, api_token = ?, api_secret = ? WHERE email = ?",
-           [plataforma, loja_url, api_token, api_secret, u["email"]])
+           [plataforma, loja_url, cifrar_campo_loja(api_token), cifrar_campo_loja(api_secret), u["email"]])
     return jsonify(sucesso=True)
 
 
