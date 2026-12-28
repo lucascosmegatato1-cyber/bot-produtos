@@ -1,0 +1,48 @@
+# DropAI Premium — definição versionada do serviço web (auditoria A11).
+# ATENÇÃO: se o serviço atual foi criado manualmente no painel, confira
+# nome/região/plano antes de sincronizar o Blueprint para não criar um
+# serviço duplicado. Os valores abaixo também podem ser aplicados
+# manualmente em Settings (Start Command / Health Check Path).
+services:
+  - type: web
+    name: bot-produtos
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 300 --graceful-timeout 30 --bind 0.0.0.0:$PORT
+    healthCheckPath: /saude
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.7"
+      # Segredos e configuração: definidos no painel (sync: false = o
+      # Blueprint não cria nem sobrescreve o valor).
+      - key: FLASK_SECRET
+        sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: VIP_EMAILS
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CHAVE_GOOGLE
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_ID
+        sync: false
+      - key: SHOPIFY_CLIENT_ID
+        sync: false
+      - key: SHOPIFY_CLIENT_SECRET
+        sync: false
+      - key: NUVEMSHOP_APP_ID
+        sync: false
+      - key: NUVEMSHOP_APP_SECRET
+        sync: false
