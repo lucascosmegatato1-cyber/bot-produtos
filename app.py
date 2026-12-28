@@ -12,6 +12,7 @@ import secrets
 import threading
 import ipaddress
 import base64
+from datetime import datetime, timezone, timedelta
 from html import escape, unescape
 from html.parser import HTMLParser
 from functools import wraps
@@ -310,6 +311,178 @@ def db_run(sql, params=(), fetch=False):
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# QUOTA POR USUARIO + MEDICAO DE CUSTO DAS ROTAS PAGAS (C1, Fase 0 item 4)
+# ---------------------------------------------------------------------------
+# Cada tentativa iniciada numa rota paga gera um registro "marcador"
+# (provedor='dropai') e cada chamada real a um provedor pago gera o seu
+# registro, todos com o mesmo operacao_id. A quota conta operacoes
+# distintas (COUNT DISTINCT operacao_id), entao o fallback OpenAI->Gemini
+# de uma mesma importacao/sugestao nao conta dobrado. A contagem vem da
+# tabela uso_api (persistente: sobrevive a restart/deploy).
+# Janela de dia/mes: calendario de America/Sao_Paulo.
+# VIP (flag eh_vip ou VIP_EMAILS): sem limite, mas sempre medido.
+# Falha ao medir/contar NUNCA quebra a operacao principal (best-effort):
+# se o banco falhar na checagem, a operacao prossegue (fail-open) e o
+# problema fica registrado no log sem dados sensiveis.
+
+try:
+    from zoneinfo import ZoneInfo
+    _FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
+except Exception:  # sem tzdata: Brasil nao tem horario de verao desde 2019
+    _FUSO_BRASILIA = timezone(timedelta(hours=-3))
+
+
+def _env_int(nome, padrao):
+    """Inteiro de env com default seguro: valor invalido/negativo usa o padrao."""
+    try:
+        valor = int(str(os.environ.get(nome, "")).strip())
+        return valor if valor >= 0 else padrao
+    except (TypeError, ValueError):
+        return padrao
+
+
+def _env_preco(nome):
+    """Tarifa USD de env ou None (sem tarifa = custo desconhecido, nunca inventado)."""
+    bruto = str(os.environ.get(nome, "")).strip().replace(",", ".")
+    if not bruto:
+        return None
+    try:
+        valor = float(bruto)
+        return valor if valor >= 0 else None
+    except ValueError:
+        return None
+
+
+# Tetos por usuario comum (VIP nao tem teto). 0 = bloqueia tudo para nao-VIP.
+QUOTA_IMPORTACOES_DIA = _env_int("QUOTA_IMPORTACOES_DIA", 30)
+QUOTA_IMPORTACOES_MES = _env_int("QUOTA_IMPORTACOES_MES", 300)
+QUOTA_BUSCAS_DIA = _env_int("QUOTA_BUSCAS_DIA", 60)        # imagens+videos+ofertas
+QUOTA_SUGESTOES_DIA = _env_int("QUOTA_SUGESTOES_DIA", 30)  # ideias da prateleira (IA)
+
+# Tarifas para ESTIMAR custo (USD). Sem valor configurado, custo_usd fica NULL
+# (desconhecido) em vez de um numero inventado. Ao configurar, confira a
+# tabela atual do provedor: preco muda por modelo/plano e estes valores sao
+# apenas a estimativa que o dono do app declarou no ambiente.
+PRECO_OPENAI_1M_ENTRADA = _env_preco("OPENAI_PRECO_1M_ENTRADA_USD")
+PRECO_OPENAI_1M_SAIDA = _env_preco("OPENAI_PRECO_1M_SAIDA_USD")
+PRECO_GEMINI_1M_ENTRADA = _env_preco("GEMINI_PRECO_1M_ENTRADA_USD")
+PRECO_GEMINI_1M_SAIDA = _env_preco("GEMINI_PRECO_1M_SAIDA_USD")
+PRECO_SERPAPI_BUSCA = _env_preco("SERPAPI_PRECO_BUSCA_USD")
+PRECO_YOUTUBE_BUSCA = _env_preco("YOUTUBE_PRECO_BUSCA_USD")
+
+_TIPOS_BUSCA = ("busca_ofertas", "busca_imagens", "busca_videos")
+_LOCK_QUOTA = threading.Lock()
+
+
+def _inicios_janela():
+    """Epoch do inicio de hoje e do mes (America/Sao_Paulo)."""
+    agora = datetime.now(_FUSO_BRASILIA)
+    inicio_dia = agora.replace(hour=0, minute=0, second=0, microsecond=0)
+    inicio_mes = inicio_dia.replace(day=1)
+    return inicio_dia.timestamp(), inicio_mes.timestamp()
+
+
+def _custo_estimado_usd(provedor, tokens_entrada, tokens_saida, unidades):
+    """Custo estimado ou None quando falta tarifa ou token (nunca inventa)."""
+    if provedor in ("openai", "gemini"):
+        preco_e = PRECO_OPENAI_1M_ENTRADA if provedor == "openai" else PRECO_GEMINI_1M_ENTRADA
+        preco_s = PRECO_OPENAI_1M_SAIDA if provedor == "openai" else PRECO_GEMINI_1M_SAIDA
+        if preco_e is None or preco_s is None or tokens_entrada is None or tokens_saida is None:
+            return None
+        return (tokens_entrada * preco_e + tokens_saida * preco_s) / 1_000_000
+    if provedor == "serpapi":
+        return None if PRECO_SERPAPI_BUSCA is None else PRECO_SERPAPI_BUSCA * unidades
+    if provedor == "youtube":
+        return None if PRECO_YOUTUBE_BUSCA is None else PRECO_YOUTUBE_BUSCA * unidades
+    return None
+
+
+def registrar_uso(usuario_email, tipo, provedor, modelo=None, operacao_id=None,
+                  tokens_entrada=None, tokens_saida=None, unidades=1, sucesso=True):
+    """Grava uma chamada paga (ou o marcador da tentativa) em uso_api.
+
+    Best-effort: qualquer falha aqui so gera aviso no log, sem e-mail, sem
+    prompt e sem credencial, e nunca interrompe a operacao do usuario.
+    """
+    if not usuario_email:
+        return
+    try:
+        def _tok(v):
+            try:
+                return max(0, int(v)) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+        te, ts = _tok(tokens_entrada), _tok(tokens_saida)
+        db_run(
+            "INSERT INTO uso_api (usuario_email, tipo, provedor, modelo, operacao_id, "
+            "tokens_entrada, tokens_saida, unidades, custo_usd, sucesso, criado) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [str(usuario_email), tipo, provedor, modelo, operacao_id, te, ts,
+             int(unidades or 1), _custo_estimado_usd(provedor, te, ts, int(unidades or 1)),
+             1 if sucesso else 0, time.time()],
+        )
+    except Exception:
+        print("AVISO: nao foi possivel registrar uso de API (medicao best-effort).")
+
+
+def _contar_tentativas(usuario_email, tipos, desde):
+    marcadores = ", ".join("?" for _ in tipos)
+    linhas = db_run(
+        f"SELECT COUNT(DISTINCT operacao_id) FROM uso_api "
+        f"WHERE usuario_email = ? AND tipo IN ({marcadores}) AND criado >= ?",
+        [usuario_email, *tipos, desde], fetch=True,
+    ) or [(0,)]
+    return int(linhas[0][0] or 0)
+
+
+def _reservar_quota(usuario, tipo, limites):
+    """Checa a quota e registra a tentativa ANTES de qualquer gasto.
+
+    limites: lista de (tipos_contados, maximo, desde, rotulo, texto_renova).
+    Devolve (operacao_id, None) se pode prosseguir ou (None, resposta_429).
+    VIP nunca bloqueia. A checagem+registro sao serializados por lock para
+    requisicoes simultaneas nao furarem o teto (processo unico, 1 worker).
+    """
+    operacao_id = uuid.uuid4().hex
+    with _LOCK_QUOTA:
+        if not usuario.get("eh_vip"):
+            try:
+                for tipos, maximo, desde, rotulo, renova in limites:
+                    if _contar_tentativas(usuario["email"], tipos, desde) >= maximo:
+                        return None, (jsonify(
+                            erro=f"Limite {rotulo} atingido ({maximo}). {renova}",
+                            limite=maximo, tipo=tipo), 429)
+            except Exception:
+                # fail-open deliberado: banco indisponivel nao pode travar o
+                # app inteiro; a medicao continua best-effort abaixo.
+                print("AVISO: nao foi possivel checar quota (operacao liberada).")
+        registrar_uso(usuario["email"], tipo, "dropai", operacao_id=operacao_id)
+    return operacao_id, None
+
+
+def _limites_importacao():
+    dia, mes = _inicios_janela()
+    return [
+        (("importacao",), QUOTA_IMPORTACOES_DIA, dia,
+         "diário de importações", "Renova à meia-noite (horário de Brasília)."),
+        (("importacao",), QUOTA_IMPORTACOES_MES, mes,
+         "mensal de importações", "Renova no dia 1º do próximo mês (horário de Brasília)."),
+    ]
+
+
+def _limites_buscas():
+    dia, _mes = _inicios_janela()
+    return [(_TIPOS_BUSCA, QUOTA_BUSCAS_DIA, dia,
+             "diário de buscas", "Renova à meia-noite (horário de Brasília).")]
+
+
+def _limites_sugestoes():
+    dia, _mes = _inicios_janela()
+    return [(("sugestao_ia",), QUOTA_SUGESTOES_DIA, dia,
+             "diário de sugestões da IA", "Renova à meia-noite (horário de Brasília).")]
+
+
 PREFIXOS_HASH = ("scrypt:", "pbkdf2:")
 
 
@@ -455,6 +628,35 @@ def init_db():
         ON store_connections (user_id)
     """)
 
+    # Medicao de uso/custo das rotas pagas e base da quota por usuario (C1).
+    # Um registro marcador (provedor='dropai') por tentativa iniciada e um
+    # registro por chamada real ao provedor, ligados pelo operacao_id.
+    # custo_usd NULL = desconhecido (sem tarifa configurada ou sem tokens).
+    db_run("""
+        CREATE TABLE IF NOT EXISTS uso_api (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            usuario_email TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            provedor TEXT NOT NULL,
+            modelo TEXT,
+            operacao_id TEXT,
+            tokens_entrada INTEGER,
+            tokens_saida INTEGER,
+            unidades INTEGER NOT NULL DEFAULT 1,
+            custo_usd REAL,
+            sucesso INTEGER NOT NULL DEFAULT 1,
+            criado REAL NOT NULL
+        )
+    """)
+    db_run("""
+        CREATE INDEX IF NOT EXISTS idx_uso_api_usuario_criado
+        ON uso_api (usuario_email, criado)
+    """)
+    db_run("""
+        CREATE INDEX IF NOT EXISTS idx_uso_api_usuario_tipo_criado
+        ON uso_api (usuario_email, tipo, criado)
+    """)
+
     # Bancos criados em versões anteriores: acrescenta as colunas novas (ignora se já existirem)
     for alter in ("ALTER TABLE usuarios ADD COLUMN telefone TEXT",
                   "ALTER TABLE usuarios ADD COLUMN telefone_verificado INTEGER DEFAULT 0",
@@ -522,7 +724,7 @@ def listar_modelos():
 MODELO_OK = None  # último modelo que respondeu: é tentado primeiro nas próximas chamadas
 
 
-def _chamar_gemini(corpo, registrar, timeout_val):
+def _chamar_gemini(corpo, registrar, timeout_val, usuario_email="", tipo_operacao="sugestao_ia", operacao_id=None):
     global MODELO_OK
     modelos = list(listar_modelos())
     if MODELO_OK in modelos:
@@ -535,12 +737,33 @@ def _chamar_gemini(corpo, registrar, timeout_val):
             try:
                 r = requests.post(url, headers=headers, json=corpo, timeout=timeout_val)
             except Exception:
+                registrar_uso(usuario_email, tipo_operacao, "gemini", modelo=modelo,
+                              operacao_id=operacao_id, sucesso=False)
                 registrar(modelo + ": falha de conexao")
                 r = None
             if r is not None:
                 if r.status_code == 200:
                     MODELO_OK = modelo
-                    return r.json()
+                    try:
+                        dados = r.json()
+                    except ValueError:
+                        registrar_uso(usuario_email, tipo_operacao, "gemini", modelo=modelo,
+                                      operacao_id=operacao_id, sucesso=False)
+                        raise
+                    uso = dados.get("usageMetadata") or {} if isinstance(dados, dict) else {}
+                    tokens_saida = uso.get("candidatesTokenCount")
+                    if uso.get("thoughtsTokenCount") is not None:
+                        try:
+                            tokens_saida = int(tokens_saida or 0) + int(uso["thoughtsTokenCount"])
+                        except (TypeError, ValueError):
+                            pass
+                    registrar_uso(usuario_email, tipo_operacao, "gemini", modelo=modelo,
+                                  operacao_id=operacao_id,
+                                  tokens_entrada=uso.get("promptTokenCount"),
+                                  tokens_saida=tokens_saida, sucesso=True)
+                    return dados
+                registrar_uso(usuario_email, tipo_operacao, "gemini", modelo=modelo,
+                              operacao_id=operacao_id, sucesso=False)
                 
                 err_msg = motivo(r)
                 if r.status_code == 429:
@@ -559,7 +782,8 @@ def _chamar_gemini(corpo, registrar, timeout_val):
     return None
 
 
-def _chamar_openai(prompt, registrar, timeout_val):
+def _chamar_openai(prompt, registrar, timeout_val, usuario_email="", tipo_operacao="sugestao_ia", operacao_id=None):
+    dados = {}
     try:
         resposta = requests.post(
             "https://api.openai.com/v1/chat/completions",
@@ -575,17 +799,35 @@ def _chamar_openai(prompt, registrar, timeout_val):
             timeout=timeout_val,
         )
         if resposta.status_code != 200:
+            registrar_uso(usuario_email, tipo_operacao, "openai", modelo=MODELO_OPENAI,
+                          operacao_id=operacao_id, sucesso=False)
             registrar(f"OpenAI: erro HTTP {resposta.status_code}.")
             return None
-        return json.loads(resposta.json()["choices"][0]["message"]["content"])
+        dados = resposta.json()
+        uso = dados.get("usage") or {} if isinstance(dados, dict) else {}
+        resultado = json.loads(dados["choices"][0]["message"]["content"])
+        registrar_uso(usuario_email, tipo_operacao, "openai",
+                      modelo=(dados.get("model") or MODELO_OPENAI) if isinstance(dados, dict) else MODELO_OPENAI,
+                      operacao_id=operacao_id,
+                      tokens_entrada=uso.get("prompt_tokens"),
+                      tokens_saida=uso.get("completion_tokens"), sucesso=True)
+        return resultado
     except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+        # Se o HTTP foi 200 mas o conteudo veio invalido, a chamada foi paga:
+        # registra com os tokens que vieram (sucesso=False = nao aproveitada).
+        uso = dados.get("usage") or {} if isinstance(dados, dict) else {}
+        registrar_uso(usuario_email, tipo_operacao, "openai",
+                      modelo=(dados.get("model") or MODELO_OPENAI) if isinstance(dados, dict) else MODELO_OPENAI,
+                      operacao_id=operacao_id,
+                      tokens_entrada=uso.get("prompt_tokens"),
+                      tokens_saida=uso.get("completion_tokens"), sucesso=False)
         registrar("OpenAI: falha de conexão ou resposta inválida.")
         return None
 
 
-def chamar_ia(prompt, registrar, chave, tipo, timeout_val=30):
+def chamar_ia(prompt, registrar, chave, tipo, timeout_val=30, usuario_email="", tipo_operacao="sugestao_ia", operacao_id=None):
     if CHAVE_OPENAI:
-        resultado = _chamar_openai(prompt, registrar, timeout_val)
+        resultado = _chamar_openai(prompt, registrar, timeout_val, usuario_email, tipo_operacao, operacao_id)
         if isinstance(resultado, dict) and isinstance(resultado.get(chave), tipo) and resultado[chave]:
             registrar("Resposta gerada pela OpenAI.")
             return resultado
@@ -598,7 +840,7 @@ def chamar_ia(prompt, registrar, chave, tipo, timeout_val=30):
         "generationConfig": {"responseMimeType": "application/json"},
     }
     try:
-        dados = _chamar_gemini(corpo, registrar, timeout_val)
+        dados = _chamar_gemini(corpo, registrar, timeout_val, usuario_email, tipo_operacao, operacao_id)
         if dados is None:
             return None
         texto = dados["candidates"][0]["content"]["parts"][0]["text"]
@@ -612,7 +854,7 @@ def chamar_ia(prompt, registrar, chave, tipo, timeout_val=30):
     return None
 
 
-def analisar(nome, descricao, custo, registrar):
+def analisar(nome, descricao, custo, registrar, usuario_email="", operacao_id=None):
     prompt = f"""
 Voce e o DropAI, uma IA especialista em E-commerce e Copywriting. 
 Analise o nome/link fornecido e a descricao/avaliacoes originais para criar um novo nome comercial exclusivo e altamente chamativo.
@@ -640,10 +882,11 @@ Tarefas:
 Responda EXCLUSIVAMENTE em JSON com as chaves exatas:
 {{"eh_tendencia": true, "titulo": "...", "descricao_html": "...", "seo_title": "...", "seo_description": "...", "search_terms": "...", "tags": "...", "especificacoes_html": "...", "marca": "", "categoria": "", "gtin": "", "ncm": "", "garantia": "", "peso_kg": 0.3, "altura_cm": 10, "largura_cm": 15, "comprimento_cm": 20}}
 """
-    return chamar_ia(prompt, registrar, "titulo", str)
+    return chamar_ia(prompt, registrar, "titulo", str, usuario_email=usuario_email,
+                     tipo_operacao="importacao", operacao_id=operacao_id)
 
 
-def sugerir_tendencias(termo, registrar, lote_num):
+def sugerir_tendencias(termo, registrar, lote_num, usuario_email="", operacao_id=None):
     prompt = f"""
 Voce e o DropAI, curador especialista em e-commerce. O usuario pediu o termo: "{termo}".
 Gere o lote {lote_num} de exatamente 20 opçoes comerciais detalhadas baseadas neste termo.
@@ -654,7 +897,9 @@ Responda EXCLUSIVAMENTE em formato JSON contendo uma lista chamada "produtos" co
 - "custo_estimado": Preco de custo realista em Reais (ex: 50.00)
 - "motivo_tendencia": Por que vende bem
 """
-    return chamar_ia(prompt, registrar, "produtos", list, timeout_val=150)
+    return chamar_ia(prompt, registrar, "produtos", list, timeout_val=150,
+                     usuario_email=usuario_email, tipo_operacao="sugestao_ia",
+                     operacao_id=operacao_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1386,7 +1631,9 @@ def processar(job_id, d):
                 descricao_total = (descricao_total + "\n\n" + texto_origem).strip()
 
             reg(f"DropAI analisando e sintetizando nome para {plataforma.upper()}...")
-            analise = analisar(d["nome"], descricao_total, d["custo"], reg)
+            analise = analisar(d["nome"], descricao_total, d["custo"], reg,
+                               usuario_email=d.get("usuario_email", ""),
+                               operacao_id=d.get("operacao_id"))
             sem_ia = not analise or not analise["titulo"].strip()
             if sem_ia:
                 analise = _dados_para_rascunho(d["nome"], d["descricao"], texto_origem)
@@ -2070,6 +2317,9 @@ def buscar_videos_produto():
     termo = re.sub(r"\s+", " ", str(d.get("termo", "")).strip())[:180]
     if len(termo) < 3:
         return jsonify(erro="Informe o nome do produto para procurar vídeos."), 400
+    operacao_id, bloqueio = _reservar_quota(g.usuario, "busca_videos", _limites_buscas())
+    if bloqueio:
+        return bloqueio
     try:
         r = requests.get("https://www.googleapis.com/youtube/v3/search", params={
             "part": "snippet", "type": "video", "q": termo, "maxResults": 6,
@@ -2077,6 +2327,8 @@ def buscar_videos_produto():
             "relevanceLanguage": "pt", "key": YOUTUBE_API_KEY}, timeout=20)
         dados = r.json()
         if r.status_code != 200:
+            registrar_uso(g.usuario["email"], "busca_videos", "youtube",
+                          operacao_id=operacao_id, sucesso=False)
             return jsonify(erro="A busca do YouTube falhou. Confira a configuração da API."), 502
         videos = []
         for item in dados.get("items", []):
@@ -2087,8 +2339,12 @@ def buscar_videos_produto():
                                "titulo": snippet.get("title", "Vídeo"),
                                "canal": snippet.get("channelTitle", ""),
                                "imagem": snippet.get("thumbnails", {}).get("medium", {}).get("url", "")})
+        registrar_uso(g.usuario["email"], "busca_videos", "youtube",
+                      operacao_id=operacao_id, sucesso=True)
         return jsonify(videos=videos)
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
+        registrar_uso(g.usuario["email"], "busca_videos", "youtube",
+                      operacao_id=operacao_id, sucesso=False)
         return jsonify(erro="Não foi possível consultar o YouTube agora."), 502
 
 
@@ -2101,12 +2357,17 @@ def buscar_imagens_produto():
     termo = re.sub(r"\s+", " ", str(d.get("termo", "")).strip())[:180]
     if len(termo) < 3:
         return jsonify(erro="Informe o nome exato do produto para buscar imagens."), 400
+    operacao_id, bloqueio = _reservar_quota(g.usuario, "busca_imagens", _limites_buscas())
+    if bloqueio:
+        return bloqueio
     try:
         r = requests.get("https://serpapi.com/search.json", params={
             "engine": "google_images", "q": termo, "gl": "br", "hl": "pt-br",
             "api_key": SERPAPI_API_KEY}, timeout=25)
         dados = r.json()
         if r.status_code != 200 or dados.get("error"):
+            registrar_uso(g.usuario["email"], "busca_imagens", "serpapi",
+                          operacao_id=operacao_id, sucesso=False)
             return jsonify(erro="A busca de imagens falhou. Confira a configuração do serviço."), 502
         candidatos = []
         for item in dados.get("images_results", [])[:12]:
@@ -2117,8 +2378,12 @@ def buscar_imagens_produto():
                                "origem": str(item.get("source") or "")[:100],
                                "pagina": url_https_exibicao(item.get("link"))[:600],
                                "miniatura": url_https_exibicao(item.get("thumbnail"))[:600]})
+        registrar_uso(g.usuario["email"], "busca_imagens", "serpapi",
+                      operacao_id=operacao_id, sucesso=True)
         return jsonify(imagens=candidatos)
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
+        registrar_uso(g.usuario["email"], "busca_imagens", "serpapi",
+                      operacao_id=operacao_id, sucesso=False)
         return jsonify(erro="Não foi possível consultar a busca de imagens agora."), 502
 
 
@@ -2179,6 +2444,9 @@ def nuvemshop_customers_data_request():
 # PRODUTOS
 # ---------------------------------------------------------------------------
 
+# Previa NAO entra na quota/medicao paga: ela so le a pagina publica de origem
+# e valida imagens por HTTP direto, sem OpenAI/Gemini/SerpAPI/YouTube.
+# O limite proprio de 15/h abaixo continua valendo.
 @app.route("/api/produtos/previa", methods=["POST"])
 @requer_login
 def previa_produto():
@@ -2257,6 +2525,12 @@ def novo():
         if p_video.scheme != "https" or (p_video.hostname or "").lower() not in ("youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"):
             return jsonify(erro="Escolha um link seguro do YouTube."), 400
 
+    # Quota antes de enfileirar/gastar: tentativa iniciada conta, mesmo se o
+    # job falhar depois. VIP nao bloqueia, mas a tentativa e medida.
+    operacao_id, bloqueio = _reservar_quota(u, "importacao", _limites_importacao())
+    if bloqueio:
+        return bloqueio
+
     # limpa tarefas antigas da memória
     agora = time.time()
     for k in [k for k, v in JOBS.items() if agora - v.get("criado", agora) > 3600]:
@@ -2281,6 +2555,7 @@ def novo():
         "api_secret": u["api_secret"],
         "usuario_id": u["id"],
         "usuario_email": u["email"],
+        "operacao_id": operacao_id,
         "eh_vip": u["eh_vip"],   # vem do servidor, não do navegador
         "marca": str(d.get("marca", "")).strip()[:120],
         "categoria": str(d.get("categoria", "")).strip()[:120],
@@ -2301,15 +2576,24 @@ ORDENS_PRATELEIRA = {
 }
 
 
-def buscar_ofertas_prateleira(nicho, ordem):
-    with requests.get("https://serpapi.com/search.json", params={
-        "engine": "google_shopping", "q": nicho, "gl": "br", "hl": "pt",
-        "api_key": SERPAPI_API_KEY,
-    }, timeout=25) as resposta:
-        resposta.raise_for_status()
-        dados = resposta.json()
+def buscar_ofertas_prateleira(nicho, ordem, usuario_email="", operacao_id=None):
+    try:
+        with requests.get("https://serpapi.com/search.json", params={
+            "engine": "google_shopping", "q": nicho, "gl": "br", "hl": "pt",
+            "api_key": SERPAPI_API_KEY,
+        }, timeout=25) as resposta:
+            resposta.raise_for_status()
+            dados = resposta.json()
+    except Exception:
+        registrar_uso(usuario_email, "busca_ofertas", "serpapi",
+                      operacao_id=operacao_id, sucesso=False)
+        raise
     if dados.get("error"):
+        registrar_uso(usuario_email, "busca_ofertas", "serpapi",
+                      operacao_id=operacao_id, sucesso=False)
         raise ValueError("Busca de ofertas indisponível")
+    registrar_uso(usuario_email, "busca_ofertas", "serpapi",
+                  operacao_id=operacao_id, sucesso=True)
 
     ofertas, vistos = [], set()
     for item in dados.get("shopping_results", []):
@@ -2368,14 +2652,20 @@ def sugerir():
             return jsonify(erro="Selecione um filtro válido."), 400
         if not SERPAPI_API_KEY:
             return jsonify(erro="Os filtros de ofertas precisam da SERPAPI_API_KEY no Render."), 503
+        operacao_id, bloqueio = _reservar_quota(g.usuario, "busca_ofertas", _limites_buscas())
+        if bloqueio:
+            return bloqueio
         try:
-            produtos = buscar_ofertas_prateleira(nicho, ordem)
+            produtos = buscar_ofertas_prateleira(nicho, ordem, g.usuario["email"], operacao_id)
         except (requests.RequestException, ValueError):
             return jsonify(erro="A pesquisa de ofertas está indisponível no momento."), 502
         return jsonify(produtos=produtos, ofertas=True, consultado_em=int(time.time()))
 
+    operacao_id, bloqueio = _reservar_quota(g.usuario, "sugestao_ia", _limites_sugestoes())
+    if bloqueio:
+        return bloqueio
     logs = []
-    res = sugerir_tendencias(nicho, logs.append, lote)
+    res = sugerir_tendencias(nicho, logs.append, lote, g.usuario["email"], operacao_id)
     if not res or "produtos" not in res:
         return jsonify(erro="DropAI em cooldown. Aguarde 1 minuto."), 500
     return jsonify(produtos=res["produtos"])
@@ -2400,6 +2690,65 @@ def meus_produtos():
     ) or []
     chaves = ("id", "plataforma", "nome", "descricao", "custo", "preco_venda", "link_origem", "imagem_url", "criado")
     return jsonify(produtos=[dict(zip(chaves, linha)) for linha in linhas])
+
+
+def _resumo_uso(usuario_email, desde):
+    """Resumo de uso do proprio usuario desde um epoch (best-effort)."""
+    tipos = ("importacao", "sugestao_ia", "busca_ofertas", "busca_imagens", "busca_videos")
+    resumo = {t: {"tentativas": 0, "chamadas_pagas": 0,
+                  "custo_usd_estimado": None, "chamadas_sem_custo": 0} for t in tipos}
+    try:
+        linhas = db_run(
+            "SELECT tipo, COUNT(DISTINCT operacao_id), "
+            "SUM(CASE WHEN provedor <> 'dropai' THEN 1 ELSE 0 END), "
+            "SUM(custo_usd), "
+            "SUM(CASE WHEN provedor <> 'dropai' AND custo_usd IS NULL THEN 1 ELSE 0 END) "
+            "FROM uso_api WHERE usuario_email = ? AND criado >= ? GROUP BY tipo",
+            [usuario_email, desde], fetch=True) or []
+    except Exception:
+        print("AVISO: nao foi possivel resumir uso de API.")
+        linhas = []
+    for tipo, tentativas, chamadas, custo, sem_custo in linhas:
+        if tipo not in resumo:
+            continue
+        resumo[tipo] = {
+            "tentativas": int(tentativas or 0),
+            "chamadas_pagas": int(chamadas or 0),
+            # None = custo desconhecido (sem tarifa configurada/sem tokens);
+            # nunca apresentar estimativa inventada como se fosse real.
+            "custo_usd_estimado": (round(float(custo), 6) if custo is not None else None),
+            "chamadas_sem_custo": int(sem_custo or 0),
+        }
+    custos = [v["custo_usd_estimado"] for v in resumo.values()
+              if v["custo_usd_estimado"] is not None]
+    return {
+        "por_tipo": resumo,
+        "tentativas_total": sum(v["tentativas"] for v in resumo.values()),
+        "custo_usd_estimado": round(sum(custos), 6) if custos else None,
+        "chamadas_sem_custo": sum(v["chamadas_sem_custo"] for v in resumo.values()),
+    }
+
+
+@app.route("/api/meu-uso")
+@requer_login
+def meu_uso():
+    """Uso e limites do proprio usuario (nunca de terceiros)."""
+    u = g.usuario
+    dia, mes = _inicios_janela()
+    eh_vip = bool(u.get("eh_vip"))
+    return jsonify(
+        eh_vip=eh_vip,
+        sem_limite=eh_vip,
+        fuso="America/Sao_Paulo",
+        limites=None if eh_vip else {
+            "importacoes_dia": QUOTA_IMPORTACOES_DIA,
+            "importacoes_mes": QUOTA_IMPORTACOES_MES,
+            "buscas_dia": QUOTA_BUSCAS_DIA,
+            "sugestoes_dia": QUOTA_SUGESTOES_DIA,
+        },
+        hoje=_resumo_uso(u["email"], dia),
+        mes=_resumo_uso(u["email"], mes),
+    )
 
 
 @app.route("/manifest.json")

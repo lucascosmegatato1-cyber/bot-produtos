@@ -482,6 +482,11 @@
             <a onclick="removerTelefone()" style="color: var(--danger);">Remover WhatsApp da conta</a>
           </div>
         </div>
+
+        <div class="card">
+          <h3 style="font-size: 1rem; margin-bottom: 12px; color: var(--primary);">📊 Meu uso</h3>
+          <p id="conta-uso" style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.7;">Carregando…</p>
+        </div>
       </div>
 
       <!-- ABA CONFIGURAÇÕES DA LOJA -->
@@ -911,11 +916,33 @@
       atualizarStatusConexoesLojas();
 
       atualizarStatusWhatsapp();
+      atualizarMeuUso();
 
       // Se a loja ainda não foi configurada, leva o usuário direto para a aba Loja
       if(!usuarioAtual.loja_configurada) {
         mudarAba('config', document.querySelectorAll('.tab-btn')[2]);
       }
+    }
+
+    // ---------- Conta: uso e limites (quota) ----------
+    function atualizarMeuUso() {
+      const el = document.getElementById('conta-uso');
+      if (!el) return;
+      api('/api/meu-uso').then(res => {
+        if (res.status !== 200) { el.innerText = 'Não foi possível carregar seu uso agora.'; return; }
+        const u = res.body, hoje = u.hoje.por_tipo, mes = u.mes.por_tipo;
+        const buscasHoje = hoje.busca_ofertas.tentativas + hoje.busca_imagens.tentativas + hoje.busca_videos.tentativas;
+        const lim = u.limites;
+        const teto = (valor, maximo) => u.sem_limite ? valor + ' (sem limite 👑)' : valor + ' de ' + maximo;
+        let texto = 'Importações hoje: ' + teto(hoje.importacao.tentativas, lim && lim.importacoes_dia) +
+          ' · no mês: ' + teto(mes.importacao.tentativas, lim && lim.importacoes_mes) + '\n' +
+          'Buscas hoje: ' + teto(buscasHoje, lim && lim.buscas_dia) +
+          ' · Sugestões IA hoje: ' + teto(hoje.sugestao_ia.tentativas, lim && lim.sugestoes_dia);
+        if (u.mes.custo_usd_estimado != null) {
+          texto += '\nCusto estimado das APIs no mês: US$ ' + u.mes.custo_usd_estimado.toFixed(4);
+        }
+        el.innerText = texto;
+      }).catch(() => { el.innerText = 'Não foi possível carregar seu uso agora.'; });
     }
 
     // ---------- Conta: WhatsApp de recuperação ----------
