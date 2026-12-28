@@ -1108,7 +1108,10 @@
       }
     }
 
-    function enviarProduto(comPrevia = false) {
+    let ultimaImportacaoComPrevia = false;
+
+    function enviarProduto(comPrevia = false, forcarReimportacao = false) {
+      ultimaImportacaoComPrevia = comPrevia;
       const nome = document.getElementById('nome').value.trim();
       const descricao = document.getElementById('descricao').value.trim();
       const custo = document.getElementById('custo').value.trim();
@@ -1149,8 +1152,19 @@
       document.getElementById('preview-box').style.display = 'none';
       document.getElementById('source-link-box').style.display = 'none';
 
-      api('/api/produtos', {nome, descricao, custo, sku, imagens, estoque, peso, marca, categoria, gtin, ncm, garantia_meses, video_url, link_origem: comPrevia ? previaOrigem.link : '', fotos_revisadas: comPrevia})
+      api('/api/produtos', {nome, descricao, custo, sku, imagens, estoque, peso, marca, categoria, gtin, ncm, garantia_meses, video_url, link_origem: comPrevia ? previaOrigem.link : '', fotos_revisadas: comPrevia, forcar_reimportacao: forcarReimportacao})
       .then(res => {
+        if(res.body.ja_importado) {
+          // Anti-duplicado: nada foi criado nem gasto. Oferece forçar.
+          btn.disabled = false;
+          spinner.style.display = 'none';
+          logsBox.innerText = res.body.erro;
+          document.getElementById('status-badge').innerText = 'Já importado ℹ️';
+          if(confirm(res.body.erro + '\n\nQuer importar mesmo assim e criar uma segunda cópia na loja?')) {
+            enviarProduto(comPrevia, true);
+          }
+          return;
+        }
         if(res.body.erro) {
           alert(res.body.erro);
           btn.disabled = false;
@@ -1187,11 +1201,17 @@
             } catch(e) {}
           }
 
-          if(job.status === 'ok' || job.status === 'erro') {
+          if(job.status === 'ok' || job.status === 'erro' || job.status === 'duplicado') {
             clearInterval(interval);
             document.getElementById('btn-enviar').disabled = false;
             document.getElementById('spinner-enviar').style.display = 'none';
-            document.getElementById('status-badge').innerText = job.status === 'ok' ? 'Concluído ✅' : 'Erro ❌';
+            document.getElementById('status-badge').innerText =
+              job.status === 'ok' ? 'Concluído ✅'
+              : job.status === 'duplicado' ? 'Já importado ℹ️' : 'Erro ❌';
+            if(job.status === 'duplicado' &&
+               confirm('Este produto já tinha sido importado e nenhum duplicado foi criado.\n\nQuer importar mesmo assim e criar uma segunda cópia na loja?')) {
+              enviarProduto(ultimaImportacaoComPrevia, true);
+            }
             
             if(job.resultado_ia) {
               document.getElementById('prev-nome-titulo').innerText = job.resultado_ia.titulo;

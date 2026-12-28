@@ -10,6 +10,7 @@ import hmac
 import hashlib
 import secrets
 import threading
+import unicodedata
 import ipaddress
 import base64
 from datetime import datetime, timezone, timedelta
@@ -599,6 +600,10 @@ def init_db():
             preco_venda REAL NOT NULL DEFAULT 0,
             link_origem TEXT DEFAULT '',
             imagem_url TEXT DEFAULT '',
+            chave_idempotencia TEXT,
+            sku TEXT,
+            id_externo TEXT,
+            url_externa TEXT,
             criado REAL NOT NULL
         )
     """)
@@ -661,11 +666,26 @@ def init_db():
     for alter in ("ALTER TABLE usuarios ADD COLUMN telefone TEXT",
                   "ALTER TABLE usuarios ADD COLUMN telefone_verificado INTEGER DEFAULT 0",
                   "ALTER TABLE codigos_recuperacao ADD COLUMN destino TEXT",
-                  "ALTER TABLE meus_produtos ADD COLUMN plataforma TEXT DEFAULT 'yampi'"):
+                  "ALTER TABLE meus_produtos ADD COLUMN plataforma TEXT DEFAULT 'yampi'",
+                  "ALTER TABLE meus_produtos ADD COLUMN chave_idempotencia TEXT",
+                  "ALTER TABLE meus_produtos ADD COLUMN sku TEXT",
+                  "ALTER TABLE meus_produtos ADD COLUMN id_externo TEXT",
+                  "ALTER TABLE meus_produtos ADD COLUMN url_externa TEXT"):
         try:
             db_run(alter)
         except Exception:
             pass
+    # Idempotência (C3): índice de consulta pela chave. NÃO é UNIQUE de
+    # propósito: registros antigos não têm chave e reimportações forçadas
+    # compartilham a chave-base (com sufixo de tentativa); a proteção contra
+    # duplicado é a checagem antes de importar + a fila serializada.
+    try:
+        db_run("""
+            CREATE INDEX IF NOT EXISTS idx_meus_produtos_chave
+            ON meus_produtos (usuario_email, plataforma, chave_idempotencia)
+        """)
+    except Exception:
+        pass
     # Migração: senhas antigas salvas em texto puro passam a ser guardadas como hash
     for uid, senha in db_run("SELECT id, senha FROM usuarios", fetch=True) or []:
         if senha and not senha.startswith(PREFIXOS_HASH):
@@ -1286,14 +1306,23 @@ def _numero(valor, padrao, minimo=0.01):
 
 
 def _extrair_ids(resp_json):
-    """Devolve (product_id, sku_id) da resposta de criação de produto."""
+    """Devolve (product_id, sku_id, url_externa) da criação de produto.
+
+    A URL só é aproveitada se a própria API devolver uma URL http(s);
+    nunca montamos endereço da loja por chute.
+    """
     d = resp_json.get("data", resp_json) if isinstance(resp_json, dict) else {}
+    if not isinstance(d, dict):
+        d = {}
     produto_id = d.get("id")
     skus = d.get("skus")
     if isinstance(skus, dict):
         skus = skus.get("data")
     sku_id = skus[0].get("id") if isinstance(skus, list) and skus else None
-    return produto_id, sku_id
+    url_externa = str(d.get("url") or "").strip()
+    if not url_externa.lower().startswith(("http://", "https://")):
+        url_externa = ""
+    return produto_id, sku_id, url_externa[:500]
 
 
 def configurar_estoque(raiz, headers, sku_id, quantidade, registrar):
@@ -1389,11 +1418,11 @@ def cadastrar_yampi(alias, user_token, secret_key, analise, custo, venda, sku, i
                       "Apague ou renomeie o antigo na Yampi e importe de novo.")
         else:
             registrar("Erro na Yampi (" + str(r.status_code) + "): " + r.text[:300])
-        return False
+        return {"ok": False}
     try:
-        produto_id, sku_id = _extrair_ids(r.json())
+        produto_id, sku_id, url_externa = _extrair_ids(r.json())
     except Exception:
-        produto_id, sku_id = None, None
+        produto_id, sku_id, url_externa = None, None, ""
 
     if not sku_id and produto_id:
         try:
@@ -1412,7 +1441,8 @@ def cadastrar_yampi(alias, user_token, secret_key, analise, custo, venda, sku, i
     registrar(f"⚖️ Frete: peso {peso:.2f} kg, {sku_corpo['length']}x{sku_corpo['width']}x{sku_corpo['height']} cm (confira na Yampi, pois parte é estimativa da IA).")
     if not publicar:
         registrar("📝 Produto salvo como rascunho. Revise na Yampi e publique.")
-    return True
+    return {"ok": True, "id_externo": str(produto_id or ""),
+            "url_externa": url_externa}
 
 
 def _shopify_graphql(loja, token, query, variables=None):
@@ -1481,7 +1511,7 @@ def cadastrar_shopify(loja, token, analise, custo, venda, sku, imagens, estoque,
                   inventoryAdjustQuantities(input: $input) @idempotent(key: $key) {
                     userErrors { field message } }
                 }
-            """, {"input": {"reason": "correction", "name": "available", "changes": [{"inventoryItemId": item, "locationId": locais[0]["id"], "delta": qty, "changeFromQuantity": 0}]}, "key": str(uuid.uuid4())})
+            """, {"input": {"reason": "correction", "name": "available", "changes": [{"inventoryItemId": item, "locationId": locais[0]["id"], "delta": qty, "changeFromQuantity": 0}]}, "key": str(uuid.uuid5(uuid.NAMESPACE_URL, f"dropai-estoque:{loja}:{sku}:{qty}"))})
             errs = (inventory.get("inventoryAdjustQuantities") or {}).get("userErrors", [])
             if errs:
                 registrar("⚠️ Produto criado, mas o estoque da Shopify precisa de revisão: " + json.dumps(errs, ensure_ascii=False)[:300])
@@ -1490,7 +1520,11 @@ def cadastrar_shopify(loja, token, analise, custo, venda, sku, imagens, estoque,
         else:
             registrar("⚠️ Produto criado, mas não encontrei local ativo para configurar o estoque Shopify.")
     registrar(f"📝 Shopify: produto {titulo} salvo como rascunho; revise e publique no painel.")
-    return True
+    numero_id = str(produto_id).rsplit("/", 1)[-1]
+    url_externa = (f"https://{loja}/admin/products/{numero_id}"
+                   if numero_id.isdigit() else "")
+    return {"ok": True, "id_externo": str(produto_id or ""),
+            "url_externa": url_externa}
 
 
 def cadastrar_nuvemshop(loja_id, token, analise, custo, venda, sku, imagens, estoque, peso_manual, registrar):
@@ -1537,8 +1571,21 @@ def cadastrar_nuvemshop(loja_id, token, analise, custo, venda, sku, imagens, est
     resposta = requests.post(raiz + "/products", headers=headers, json=corpo, timeout=90)
     if resposta.status_code not in (200, 201):
         raise RuntimeError(f"Nuvemshop API ({resposta.status_code}): {resposta.text[:450]}")
+    id_externo, url_externa = "", ""
+    try:
+        criado = resposta.json()
+        if isinstance(criado, dict):
+            id_externo = str(criado.get("id") or "")
+            permalink = criado.get("permalink") or criado.get("url") or ""
+            if isinstance(permalink, dict):
+                permalink = permalink.get("pt") or next(iter(permalink.values()), "")
+            permalink = str(permalink or "").strip()
+            if permalink.lower().startswith(("http://", "https://")):
+                url_externa = permalink[:500]
+    except Exception:
+        pass
     registrar(f"📝 Nuvemshop: produto {titulo} criado como oculto para revisão; confirme preço, estoque e publique no painel.")
-    return True
+    return {"ok": True, "id_externo": id_externo, "url_externa": url_externa}
 
 
 def _dados_para_rascunho(nome, descricao, texto_origem):
@@ -1558,6 +1605,192 @@ def _dados_para_rascunho(nome, descricao, texto_origem):
             f"<p>{escape(linha)}</p>" for linha in descricao[:12000].splitlines() if linha.strip()
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# IDEMPOTÊNCIA ANTI-DUPLICADO (C3)
+# Chave determinística por usuário + plataforma + identidade da origem.
+# Repetir a mesma importação gera a mesma chave e o mesmo SKU, então a
+# checagem no histórico barra o duplicado antes de gastar IA e antes de
+# criar outro produto na loja. Reimportação intencional usa sufixo de
+# tentativa (:r2, :r3...) na chave e SKU distinto.
+# ---------------------------------------------------------------------------
+
+_PARAMS_RASTREIO = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "gclsrc", "dclid", "msclkid", "mc_cid", "mc_eid",
+    "igshid", "ref", "ref_src", "spm", "_ga",
+}
+
+
+def _normalizar_link_origem(link):
+    """Forma canônica do link de origem para comparar importações.
+
+    Ignora esquema maiúsculo, fragmento e parâmetros de rastreio; mantém
+    caminho e parâmetros que identificam o produto/variante.
+    """
+    try:
+        p = urlparse(str(link or "").strip())
+    except Exception:
+        return ""
+    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+        return ""
+    host = p.hostname.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    caminho = re.sub(r"/+$", "", p.path or "")
+    params = sorted(
+        (k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+        if k.lower() not in _PARAMS_RASTREIO
+    )
+    query = urlencode(params)
+    return f"{host}{caminho}" + (f"?{query}" if query else "")
+
+
+def _normalizar_texto_identidade(texto):
+    """Nome/marca comparáveis: sem acento, minúsculo, espaços colapsados."""
+    t = unicodedata.normalize("NFKD", str(texto or ""))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", t).strip().casefold()
+
+
+def _identidade_importacao(nome, link, sku_informado, gtin, marca):
+    """Identidade estável do produto de origem.
+
+    Com link: o link normalizado. Sem link (cadastro manual): combinação
+    de nome + SKU informado + GTIN + marca, que é o que o lojista repete
+    ao reimportar o mesmo item manualmente.
+    """
+    link_norm = _normalizar_link_origem(link)
+    if link_norm:
+        return "link:" + link_norm
+    partes = [
+        _normalizar_texto_identidade(nome),
+        _normalizar_texto_identidade(sku_informado),
+        re.sub(r"\D", "", str(gtin or "")),
+        _normalizar_texto_identidade(marca),
+    ]
+    return "manual:" + "|".join(partes)
+
+
+def _chave_idempotencia(usuario_email, plataforma, identidade):
+    bruto = "|".join([
+        str(usuario_email or "").strip().lower(),
+        str(plataforma or "yampi").strip().lower(),
+        identidade,
+    ])
+    return hashlib.sha256(bruto.encode("utf-8")).hexdigest()
+
+
+def _sku_deterministico(sku_informado, chave, tentativa=1):
+    """SKU estável derivado da chave (sem timestamp).
+
+    Mantém o formato anterior (base + sufixo curto, até ~47 caracteres);
+    o sufixo agora é o início do hash da chave, então a mesma importação
+    gera sempre o mesmo SKU. Tentativa forçada ganha -R<n> distinto.
+    """
+    sufixo = str(chave or "")[:8].upper()
+    base = re.sub(r"[^A-Za-z0-9_-]+", "-", str(sku_informado or "").strip()).strip("-_")[:32]
+    sku = f"{base}-{sufixo}" if base else f"AUTO-{sufixo}"
+    if tentativa and int(tentativa) > 1:
+        sku = f"{sku}-R{int(tentativa)}"
+    return sku[:47]
+
+
+_COLUNAS_ANTERIOR = ("id, nome, plataforma, criado, sku, id_externo, "
+                     "url_externa, link_origem, chave_idempotencia")
+
+
+def _linha_anterior(linha):
+    if not linha:
+        return None
+    chaves = ("id", "nome", "plataforma", "criado", "sku", "id_externo",
+              "url_externa", "link_origem", "chave_idempotencia")
+    return dict(zip(chaves, linha))
+
+
+def _buscar_importacao_anterior(usuario_email, plataforma, chave, link="",
+                                somente_chave=False):
+    """Importação concluída igual a esta, se existir (ou None).
+
+    Procura primeiro pela chave; registros antigos (anteriores a este
+    recurso, sem chave) são reconhecidos pelo link de origem normalizado.
+    Falha de banco não trava a importação (fail-open registrado no log).
+    """
+    try:
+        linhas = db_run(
+            f"SELECT {_COLUNAS_ANTERIOR} FROM meus_produtos "
+            "WHERE usuario_email = ? AND plataforma = ? AND chave_idempotencia = ? "
+            "ORDER BY criado DESC LIMIT 1",
+            [usuario_email, plataforma, chave], fetch=True) or []
+        if linhas:
+            return _linha_anterior(linhas[0])
+        if somente_chave:
+            return None
+        link_norm = _normalizar_link_origem(link)
+        if not link_norm:
+            return None
+        # Registros bem antigos podem ter plataforma NULL (era só Yampi).
+        condicao_plataforma = ("(plataforma = ? OR plataforma IS NULL)"
+                               if plataforma == "yampi" else "plataforma = ?")
+        linhas = db_run(
+            f"SELECT {_COLUNAS_ANTERIOR} FROM meus_produtos "
+            f"WHERE usuario_email = ? AND {condicao_plataforma} "
+            "AND link_origem <> '' AND (chave_idempotencia IS NULL OR chave_idempotencia = '') "
+            "ORDER BY criado DESC LIMIT 500",
+            [usuario_email, plataforma], fetch=True) or []
+        for linha in linhas:
+            anterior = _linha_anterior(linha)
+            if _normalizar_link_origem(anterior.get("link_origem")) == link_norm:
+                return anterior
+    except Exception:
+        print("AVISO: nao foi possivel checar importacao duplicada.")
+    return None
+
+
+def _contar_tentativas_importacao(usuario_email, plataforma, chave_base):
+    """Quantas importações já existem para a chave-base (inclui forçadas)."""
+    try:
+        linhas = db_run(
+            "SELECT chave_idempotencia FROM meus_produtos "
+            "WHERE usuario_email = ? AND plataforma = ? "
+            "AND (chave_idempotencia = ? OR chave_idempotencia LIKE ?)",
+            [usuario_email, plataforma, chave_base, chave_base + ":r%"],
+            fetch=True) or []
+        return len(linhas)
+    except Exception:
+        return 0
+
+
+def _anterior_publico(anterior):
+    """Referência segura da importação anterior para mostrar ao usuário."""
+    if not anterior:
+        return None
+    return {
+        "nome": anterior.get("nome") or "",
+        "plataforma": anterior.get("plataforma") or "",
+        "criado": anterior.get("criado"),
+        "sku": anterior.get("sku") or "",
+        "id_externo": anterior.get("id_externo") or "",
+        "url_externa": anterior.get("url_externa") or "",
+    }
+
+
+def _mensagem_ja_importado(anterior):
+    plataforma = str((anterior or {}).get("plataforma") or "").title() or "loja"
+    nome = str((anterior or {}).get("nome") or "").strip()
+    quando = ""
+    try:
+        criado = float((anterior or {}).get("criado") or 0)
+        if criado > 0:
+            quando = " em " + datetime.fromtimestamp(
+                criado, _FUSO_BRASILIA).strftime("%d/%m/%Y às %H:%M")
+    except Exception:
+        quando = ""
+    detalhe = f' ("{nome[:80]}")' if nome else ""
+    return (f"Este produto já foi importado para a {plataforma}{quando}{detalhe}. "
+            "Nenhum produto novo foi criado, para não duplicar na sua loja.")
+
 
 
 def processar(job_id, d):
@@ -1592,6 +1825,35 @@ def processar(job_id, d):
 
             if d.get("eh_vip"):
                 reg("👑 Processamento Prioritário VIP Ativado!")
+
+            # Idempotência (C3): rechecagem dentro da fila serializada,
+            # antes de ler a página e de gastar IA. Fecha a corrida de
+            # dois cliques/jobs simultâneos que passaram pela rota.
+            chave_base = str(d.get("chave_base") or "")
+            if chave_base:
+                link_efetivo = str(d.get("link_origem") or "").strip()
+                if not link_efetivo and str(d["nome"]).lower().startswith(("http://", "https://")):
+                    link_efetivo = str(d["nome"]).split()[0]
+                anterior = _buscar_importacao_anterior(
+                    d.get("usuario_email", ""), plataforma, chave_base, link_efetivo)
+                if anterior and not d.get("forcar_reimportacao"):
+                    job["status"] = "duplicado"
+                    job["ja_importado"] = True
+                    job["produto_anterior"] = _anterior_publico(anterior)
+                    reg("ℹ️ " + _mensagem_ja_importado(anterior))
+                    reg("Se quiser uma segunda cópia na loja, use a opção de importar mesmo assim.")
+                    return
+                if anterior and d.get("forcar_reimportacao"):
+                    # Garante chave/SKU de tentativa ainda livres.
+                    tentativa = max(2, int(d.get("tentativa") or 2))
+                    while _buscar_importacao_anterior(
+                            d.get("usuario_email", ""), plataforma,
+                            f"{chave_base}:r{tentativa}", somente_chave=True):
+                        tentativa += 1
+                    d["tentativa"] = tentativa
+                    d["chave_idempotencia"] = f"{chave_base}:r{tentativa}"
+                    d["sku"] = _sku_deterministico(
+                        d.get("sku_informado", ""), chave_base, tentativa)
 
             # --- página do produto original: fotos e informações ---
             imagens = list(d.get("imagens") or [])
@@ -1663,32 +1925,50 @@ def processar(job_id, d):
             reg(f"Cadastrando na {plataforma.upper()} com multiplicador 1,5x...")
 
             venda = d["custo"] * 1.5
-            ok = False
+            resultado_loja = {"ok": False}
 
             if plataforma == "yampi":
-                ok = cadastrar_yampi(
+                resultado_loja = cadastrar_yampi(
                     d["loja_url"], d["api_token"], d["api_secret"], analise,
                     d["custo"], venda, d["sku"], imagens, estoque, d.get("peso"), reg,
                     forcar_rascunho=sem_ia or estoque_sem_confirmacao or d.get("fotos_revisadas", False),
                 )
             elif plataforma == "shopify":
-                ok = cadastrar_shopify(conexao["store_id"], conexao["access_token"], analise,
+                resultado_loja = cadastrar_shopify(conexao["store_id"], conexao["access_token"], analise,
                     d["custo"], venda, d["sku"], imagens, estoque, d.get("peso"), reg)
             elif plataforma == "nuvemshop":
-                ok = cadastrar_nuvemshop(conexao["store_id"], conexao["access_token"], analise,
+                resultado_loja = cadastrar_nuvemshop(conexao["store_id"], conexao["access_token"], analise,
                     d["custo"], venda, d["sku"], imagens, estoque, d.get("peso"), reg)
 
-            if ok:
+            if isinstance(resultado_loja, dict) and resultado_loja.get("ok"):
                 job["status"] = "ok"
-                try:
-                    db_run(
-                        "INSERT INTO meus_produtos (usuario_email, tipo, plataforma, nome, descricao, custo, preco_venda, link_origem, imagem_url, criado) VALUES (?, 'fisico', ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [d["usuario_email"], plataforma, analise.get("titulo", d["nome"]),
-                         analise.get("descricao_html", d["descricao"]), d["custo"], venda,
-                         job.get("link_origem", ""), (imagens[0] if imagens else ""), time.time()]
-                    )
-                except Exception as erro_db:
-                    reg("⚠️ O produto foi criado na loja, mas não consegui salvar no histórico: " + str(erro_db))
+                id_externo = str(resultado_loja.get("id_externo") or "")[:200]
+                url_externa = str(resultado_loja.get("url_externa") or "")[:500]
+                job["id_externo"] = id_externo
+                job["url_externa"] = url_externa
+                # Histórico é o que alimenta a checagem anti-duplicado:
+                # tenta duas vezes antes de desistir.
+                erro_db = None
+                for _tentativa_db in range(2):
+                    try:
+                        db_run(
+                            "INSERT INTO meus_produtos (usuario_email, tipo, plataforma, nome, descricao, custo, preco_venda, link_origem, imagem_url, chave_idempotencia, sku, id_externo, url_externa, criado) VALUES (?, 'fisico', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [d["usuario_email"], plataforma, analise.get("titulo", d["nome"]),
+                             analise.get("descricao_html", d["descricao"]), d["custo"], venda,
+                             job.get("link_origem", ""), (imagens[0] if imagens else ""),
+                             d.get("chave_idempotencia") or None, d.get("sku", ""),
+                             id_externo or None, url_externa or None, time.time()]
+                        )
+                        erro_db = None
+                        break
+                    except Exception as erro:
+                        erro_db = erro
+                if erro_db is not None:
+                    reg("⚠️ O produto foi criado na loja, mas não consegui salvar no histórico. "
+                        f"Guarde o SKU {d.get('sku', '')}"
+                        + (f" e o ID {id_externo}" if id_externo else "")
+                        + " para localizar o produto; sem o histórico, uma nova "
+                          "importação igual pode duplicar.")
                 reg(f"Sucesso! Produto cadastrado. Preço de Venda (1,5x): R$ {venda:.2f}")
             else:
                 job["status"] = "erro"
@@ -2511,9 +2791,37 @@ def novo():
     imagens = [x for x in re.split(r"[\s,]+", str(d.get("imagens", "")).strip())
                if x.lower().startswith(("http://", "https://"))][:MAX_IMAGENS]
 
-    sufixo_sku = str(int(time.time() * 1000))[-6:]
     sku_informado = str(d.get("sku", "")).strip()[:40]
-    sku = f"{sku_informado}-{sufixo_sku}" if sku_informado else f"AUTO-{sufixo_sku}"
+    gtin_limpo = re.sub(r"\s+", "", str(d.get("gtin", "")))[:64]
+    marca_txt = str(d.get("marca", "")).strip()[:120]
+
+    # Idempotência (C3): chave determinística e checagem de duplicado
+    # ANTES da quota e de enfileirar — repetir a importação não gasta IA
+    # nem quota e não cria outro produto na loja.
+    link_efetivo = link_origem
+    if not link_efetivo and nome.lower().startswith(("http://", "https://")):
+        link_efetivo = nome.split()[0]
+    identidade = _identidade_importacao(nome, link_efetivo, sku_informado,
+                                        gtin_limpo, marca_txt)
+    chave_base = _chave_idempotencia(u["email"], plataforma, identidade)
+    forcar_reimportacao = d.get("forcar_reimportacao") is True
+    anterior = _buscar_importacao_anterior(u["email"], plataforma, chave_base,
+                                           link_efetivo)
+    if anterior and not forcar_reimportacao:
+        return jsonify(
+            ja_importado=True,
+            erro=_mensagem_ja_importado(anterior),
+            produto_anterior=_anterior_publico(anterior),
+        ), 409
+    if anterior:
+        tentativa = _contar_tentativas_importacao(
+            u["email"], plataforma, chave_base) + 1
+        tentativa = max(2, tentativa)
+        chave_idempotencia = f"{chave_base}:r{tentativa}"
+    else:
+        tentativa = 1
+        chave_idempotencia = chave_base
+    sku = _sku_deterministico(sku_informado, chave_base, tentativa)
     try:
         garantia_meses = max(0, min(int(d.get("garantia_meses") or 0), 120))
     except (TypeError, ValueError):
@@ -2556,10 +2864,15 @@ def novo():
         "usuario_id": u["id"],
         "usuario_email": u["email"],
         "operacao_id": operacao_id,
+        "chave_base": chave_base,
+        "chave_idempotencia": chave_idempotencia,
+        "tentativa": tentativa,
+        "forcar_reimportacao": forcar_reimportacao,
+        "sku_informado": sku_informado,
         "eh_vip": u["eh_vip"],   # vem do servidor, não do navegador
-        "marca": str(d.get("marca", "")).strip()[:120],
+        "marca": marca_txt,
         "categoria": str(d.get("categoria", "")).strip()[:120],
-        "gtin": re.sub(r"\s+", "", str(d.get("gtin", "")))[:64],
+        "gtin": gtin_limpo,
         "ncm": re.sub(r"\D", "", str(d.get("ncm", "")))[:16],
         "garantia_meses": garantia_meses,
         "video_url": video_url,
@@ -2678,17 +2991,21 @@ def status(job_id):
     if not job or job.get("dono") != g.usuario["email"]:
         return jsonify(erro="Tarefa não encontrada"), 404
     return jsonify(status=job["status"], log=job["log"], resultado_ia=job.get("resultado_ia"),
-                   link_origem=job.get("link_origem", ""))
+                   link_origem=job.get("link_origem", ""),
+                   ja_importado=bool(job.get("ja_importado")),
+                   produto_anterior=job.get("produto_anterior"),
+                   id_externo=job.get("id_externo", ""),
+                   url_externa=job.get("url_externa", ""))
 
 
 @app.route("/api/meus-produtos")
 @requer_login
 def meus_produtos():
     linhas = db_run(
-        "SELECT id, plataforma, nome, descricao, custo, preco_venda, link_origem, imagem_url, criado FROM meus_produtos WHERE usuario_email = ? ORDER BY criado DESC LIMIT 50",
+        "SELECT id, plataforma, nome, descricao, custo, preco_venda, link_origem, imagem_url, sku, id_externo, url_externa, criado FROM meus_produtos WHERE usuario_email = ? ORDER BY criado DESC LIMIT 50",
         [g.usuario["email"]], fetch=True
     ) or []
-    chaves = ("id", "plataforma", "nome", "descricao", "custo", "preco_venda", "link_origem", "imagem_url", "criado")
+    chaves = ("id", "plataforma", "nome", "descricao", "custo", "preco_venda", "link_origem", "imagem_url", "sku", "id_externo", "url_externa", "criado")
     return jsonify(produtos=[dict(zip(chaves, linha)) for linha in linhas])
 
 
